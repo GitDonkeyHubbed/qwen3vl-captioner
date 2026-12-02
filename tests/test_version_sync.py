@@ -94,6 +94,57 @@ def test_readme_title_and_badge_match_app_version():
         "README links a branch archive, which ships unreleased code"
     )
 
+    # UI-published releases and release tooling that uses a PAT emit a
+    # `release: published` event. It must immediately validate the button,
+    # without paying to rerun the unrelated lint and test jobs. The URL job
+    # must inspect the default branch rather than the released tag: an older
+    # tag can still contain the retired main.zip button.
+    lint_workflow = (REPO / ".github" / "workflows" / "lint.yml").read_text(
+        encoding="utf-8"
+    )
+    assert re.search(
+        r"^  release:\s*\n    types:\s*\[published\]\s*$",
+        lint_workflow,
+        re.MULTILINE,
+    ), "lint.yml must validate URLs whenever a release is published"
+    for job_name in ("lint", "test"):
+        job = re.search(
+            rf"^  {job_name}:\s*\n(.*?)(?=^  [\w-]+:\s*$|\Z)",
+            lint_workflow,
+            re.MULTILINE | re.DOTALL,
+        )
+        assert job and "if: github.event_name != 'release'" in job.group(1), (
+            f"the {job_name} job must skip release events"
+        )
+    url_job = re.search(
+        r"^  wheel-urls:\s*\n(.*?)(?=^  [\w-]+:\s*$|\Z)",
+        lint_workflow,
+        re.MULTILINE | re.DOTALL,
+    )
+    release_ref = (
+        "ref: ${{ github.event_name == 'release' && "
+        "github.event.repository.default_branch || github.ref }}"
+    )
+    assert url_job and release_ref in url_job.group(1), (
+        "the release URL check must inspect the default branch, not an old tag"
+    )
+    assert "if: github.event_name != 'release'" not in url_job.group(1), (
+        "the release URL check must run when a release is published"
+    )
+    assert 'os.environ.get("GITHUB_EVENT_NAME") != "release"' in url_job.group(1), (
+        "release events should validate only the download button, not every wheel"
+    )
+    assert '"curl", "--head", "--location"' in url_job.group(1), (
+        "URL checks must preserve HEAD across redirects instead of downloading assets"
+    )
+
+    # The release gate runs before a manually dispatched workflow pushes its
+    # tag. Keep the same button contract there so the immutable ZIP cannot
+    # permanently embed a stale branch-download link.
+    assert "not button_ok" in workflow and "expected_button" in workflow, (
+        "release.yml must reject a tree whose README lacks the fixed asset URL"
+    )
+
 
 def test_newest_changelog_entry_matches_app_version():
     changelog = (REPO / "CHANGELOG.md").read_text(encoding="utf-8")
