@@ -55,7 +55,7 @@ jobs:
       - name: Verify tag matches every in-repo version
         run: |
           python3 - "$TAG_NAME" <<'EOF'
-          import re, sys, tomllib
+          import os, re, sys, tomllib
 
           tag = sys.argv[1].lstrip("Vv")
           # Accept either quote style, matching tests/test_version_sync.py.
@@ -91,12 +91,30 @@ jobs:
           title_ok = bool(title) and f"V{tag}" in title.group(1)
           print(f"  {'README <h1> title':18} {title.group(1).strip() if title else 'NOT FOUND'}")
 
-          if len(set(rows.values())) != 1 or not title_ok:
+          # The release ZIP is built from this exact HEAD. Refuse to tag and
+          # publish a tree whose embedded README still sends users to a branch
+          # archive, or to any URL other than the fixed release asset.
+          button = re.search(
+              r'<a href="([^"]+)">\s*<img src="https://img\.shields\.io/badge/[^"]*DOWNLOAD',
+              readme,
+          )
+          expected_button = (
+              f"https://github.com/{os.environ['GITHUB_REPOSITORY']}"
+              f"/releases/latest/download/{os.environ['DOWNLOAD_ZIP']}"
+          )
+          button_ok = bool(button) and button.group(1) == expected_button
+          print(
+              f"  {'README download':18} "
+              f"{button.group(1) if button else 'NOT FOUND'}"
+          )
+
+          if len(set(rows.values())) != 1 or not title_ok or not button_ok:
               # Workflow commands are parsed from stdout; a sys.exit message
               # goes to stderr and the annotation would be lost.
               print(
-                  "::error::Version mismatch — refusing to publish. "
-                  "Sync every location above to the tag, re-tag, and push again."
+                  "::error::Release metadata mismatch — refusing to publish. "
+                  "Sync every location above, including the download button, "
+                  "to the tag, re-tag, and push again."
               )
               sys.exit(1)
           print("All version statements agree — publishing.")
