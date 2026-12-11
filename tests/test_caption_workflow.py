@@ -786,20 +786,27 @@ def test_export_does_not_clobber_a_differing_sidecar(win, images, monkeypatch):
     assert read_caption(images[1]).text == "brand new"
 
 
+def _accept_default_and_record(monkeypatch):
+    # macOS ignores QMessageBox window titles. Check the action that pressing
+    # Enter would take, alongside each test's file and queue assertions.
+    defaults = []
+    monkeypatch.setattr(QMessageBox, "exec", lambda box: defaults.append(box.defaultButton().text()))
+    monkeypatch.setattr(QMessageBox, "clickedButton", lambda box: box.defaultButton())
+    return defaults
+
+
 def test_export_does_not_treat_an_unreadable_sidecar_as_new(win, images, monkeypatch):
     # A locked sidecar read as blank and was filed under "written safely".
     caption_path(images[0]).write_text("hand written, keep me", encoding="utf-8")
     win._cache_caption(images[0], "generated, declined", saved=False)
     _unreadable(monkeypatch, images[0])
 
-    seen = []
-    monkeypatch.setattr(QMessageBox, "exec", lambda box: seen.append(box.windowTitle()))
-    monkeypatch.setattr(QMessageBox, "clickedButton", lambda box: box.defaultButton())
+    defaults = _accept_default_and_record(monkeypatch)
     monkeypatch.setattr(QMessageBox, "information", staticmethod(lambda *a, **k: None))
 
     win._export_all_captions()
 
-    assert seen == ["Existing Caption Files Differ"]
+    assert defaults == ["Write 0 new only"]
     assert read_caption(images[0]).text == "hand written, keep me"
 
 
@@ -809,14 +816,12 @@ def test_batch_counts_an_unreadable_sidecar_as_captioned(win, images, monkeypatc
     _unreadable(monkeypatch, images[0])
     monkeypatch.setattr(type(win._engine), "is_loaded", property(lambda self: True))
 
-    seen = []
-    monkeypatch.setattr(QMessageBox, "exec", lambda box: seen.append(box.windowTitle()))
-    monkeypatch.setattr(QMessageBox, "clickedButton", lambda box: box.defaultButton())
+    defaults = _accept_default_and_record(monkeypatch)
     monkeypatch.setattr(win, "_process_next_batch_item", lambda: None)
 
     win._batch_caption_all()
 
-    assert seen == ["Existing Captions Found"]
+    assert defaults == ["Skip 1 already-captioned"]
     assert win._batch_queue == [images[1]]
 
 
@@ -851,9 +856,7 @@ def test_batch_start_offers_to_save_a_hand_edit(win, images, monkeypatch):
 
     asked = []
     _answer(monkeypatch, QMessageBox.StandardButton.Save, asked)
-    seen = []
-    monkeypatch.setattr(QMessageBox, "exec", lambda box: seen.append(box.windowTitle()))
-    monkeypatch.setattr(QMessageBox, "clickedButton", lambda box: box.defaultButton())
+    defaults = _accept_default_and_record(monkeypatch)
 
     win._batch_caption_all()
 
@@ -861,7 +864,7 @@ def test_batch_start_offers_to_save_a_hand_edit(win, images, monkeypatch):
     assert read_caption(images[1]).text == "hand typed, never saved"
     # Asked before counting sidecars, so the saved edit is already-captioned
     # and the default "Skip" keeps it out of the batch.
-    assert seen == ["Existing Captions Found"]
+    assert defaults == ["Skip 1 already-captioned"]
     assert images[1] not in win._batch_queue
     assert win._batch_current_path == images[0]
 
