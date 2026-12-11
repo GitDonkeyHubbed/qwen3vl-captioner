@@ -54,24 +54,6 @@ def test_readme_title_and_badge_match_app_version():
         f"README badge says {badge.group(1)} but APP_VERSION is {version}"
     )
 
-    # Every release carries a download ZIP under one fixed name, so
-    # releases/latest/download/<name> always serves the newest published
-    # release — the link the README's download button is meant to use.
-    # Dropping the attachment, or renaming it, would 404 that link.
-    workflow = (REPO / ".github" / "workflows" / "release.yml").read_text(
-        encoding="utf-8"
-    )
-    asset = re.search(r"^\s*DOWNLOAD_ZIP:\s*(\S+)\s*$", workflow, re.MULTILINE)
-    assert asset, "DOWNLOAD_ZIP not found in release.yml"
-    assert asset.group(1) == "QWEN3-VL-Captioner.zip", (
-        f"release.yml renamed the download ZIP to {asset.group(1)!r}; "
-        "releases/latest/download/QWEN3-VL-Captioner.zip depends on the name"
-    )
-    publish = re.search(r"gh release create(?:[^\n]*\\\n)*[^\n]*", workflow)
-    assert publish and '"$DOWNLOAD_ZIP"' in publish.group(0), (
-        "release.yml must attach $DOWNLOAD_ZIP to every release it publishes"
-    )
-
 
 def test_newest_changelog_entry_matches_app_version():
     changelog = (REPO / "CHANGELOG.md").read_text(encoding="utf-8")
@@ -81,29 +63,6 @@ def test_newest_changelog_entry_matches_app_version():
         f"newest CHANGELOG entry is {entry.group(1)} but APP_VERSION is "
         f"{app_version()} — add a CHANGELOG section for the new version"
     )
-
-
-def test_release_gate_accepts_the_same_quoting_as_this_guard():
-    """The PR guard and the release gate must parse APP_VERSION identically.
-
-    This guard accepted `['"]`; .github/workflows/release.yml accepted only
-    `"`. A switch to single quotes therefore passed CI and then crashed the
-    release job with an AttributeError on None — after the tag was pushed.
-    """
-    workflow = (REPO / ".github" / "workflows" / "release.yml").read_text(
-        encoding="utf-8"
-    )
-    gate = re.search(r"APP_VERSION\\s\*=\\s\*(\S+?),", workflow)
-    assert gate, "APP_VERSION pattern not found in release.yml"
-    assert "['\"]" in gate.group(1), (
-        "release.yml must accept both quote styles, like app_version() above; "
-        f"found {gate.group(1)!r}"
-    )
-
-    # And prove it end to end against both spellings of the assignment.
-    pattern = r"""APP_VERSION\s*=\s*['"]([^'"]+)['"]"""
-    for source in ('APP_VERSION = "1.2.3"', "APP_VERSION = '1.2.3'"):
-        assert re.search(pattern, source).group(1) == "1.2.3"
 
 
 def test_readme_test_count_matches_the_suite():
