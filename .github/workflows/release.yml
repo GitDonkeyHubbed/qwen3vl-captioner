@@ -52,28 +52,30 @@ jobs:
           fi
           echo "TAG_NAME=$TAG" >> "$GITHUB_ENV"
 
-      - name: Verify tag matches every in-repo version
+      - name: Verify the version and README download URL before tagging
+        id: verify-release
         run: |
           python3 - "$TAG_NAME" <<'EOF'
           import os, re, sys, tomllib
+          from pathlib import Path
 
           tag = sys.argv[1].lstrip("Vv")
           # Accept either quote style, matching tests/test_version_sync.py.
-          # The two patterns disagreeing meant a quoting change passed CI and
-          # then crashed this job with an AttributeError on None.
           app_match = re.search(
-              r"""APP_VERSION\s*=\s*['"]([^'"]+)['"]""", open("gui/version.py").read()
+              r"""APP_VERSION\s*=\s*['"]([^'"]+)['"]""",
+              Path("gui/version.py").read_text(encoding="utf-8"),
           )
           if app_match is None:
               sys.exit("APP_VERSION not found in gui/version.py")
           app = app_match.group(1)
-          proj = tomllib.load(open("pyproject.toml", "rb"))["project"]["version"]
-          readme = open("README.md").read()
+          with open("pyproject.toml", "rb") as project:
+              proj = tomllib.load(project)["project"]["version"]
+          readme = Path("README.md").read_text(encoding="utf-8")
           badge = re.search(
               r"img\.shields\.io/badge/version-([\d.]+)-", readme
           ).group(1)
           newest = re.search(
-              r"^## \[([\d.]+)\]", open("CHANGELOG.md").read(), re.M
+              r"^## \[([\d.]+)\]", Path("CHANGELOG.md").read_text(encoding="utf-8"), re.M
           ).group(1)
 
           rows = {
@@ -113,26 +115,27 @@ jobs:
               # goes to stderr and the annotation would be lost.
               print(
                   "::error::Release metadata mismatch — refusing to publish. "
-                  "Sync every location above, including the download button, "
-                  "to the tag, re-tag, and push again."
+                  f"Check version {tag} and the expected download URL {expected_button}."
               )
               sys.exit(1)
-          print("All version statements agree — publishing.")
+          print("Release version and download URL verified.")
           EOF
 
       - name: Extract this version's CHANGELOG section as release notes
         run: |
           python3 - <<'EOF'
           import re
+          from pathlib import Path
 
-          text = open("CHANGELOG.md").read()
+          text = Path("CHANGELOG.md").read_text(encoding="utf-8")
           m = re.search(r"^## \[[\d.]+\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.M | re.S)
           notes = m.group(1).strip() + "\n"
-          open("RELEASE_NOTES.md", "w").write(notes)
+          Path("RELEASE_NOTES.md").write_text(notes, encoding="utf-8")
           print(notes)
           EOF
 
       - name: Create and push the tag (manual dispatch only)
+        id: create-tag
         if: github.event_name == 'workflow_dispatch'
         run: |
           git config user.name "github-actions[bot]"
@@ -162,6 +165,7 @@ jobs:
           EOF
 
       - name: Publish the GitHub release
+        id: publish-release
         env:
           GH_TOKEN: ${{ github.token }}
         # gh creates the release as a draft, uploads the ZIP, and publishes

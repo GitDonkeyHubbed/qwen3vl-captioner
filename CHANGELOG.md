@@ -182,12 +182,12 @@ requirements.txt` again inside the venv.
   `releases/latest/download/QWEN3-VL-Captioner.zip` always serves the newest
   published release. The release job refuses to publish if the ZIP lacks
   the setup or run scripts or `app.py`, and checks afterwards that the link
-  resolves to the new release. The README's download button still links to
-  `main` in this release.
+  resolves to the new release. The README's download button now uses that
+  ZIP, so users get the latest published release.
 
 ### Tests
 
-- 371 collected, up from 143 at 1.4.3. CI runs the suite on Linux; it also
+- 375 collected, up from 143 at 1.4.3. CI runs the suite on Linux; it also
   passed natively on Windows when #34 was validated (311 passed, 2 POSIX-only
   skips).
 - Both defects in the first section were reproduced before being changed.
