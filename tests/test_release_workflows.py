@@ -1,6 +1,8 @@
 """Exercise the release and download checks offline, without tagging or publishing."""
 
+import re
 import runpy
+import shlex
 import shutil
 import subprocess
 import sys
@@ -11,6 +13,7 @@ from unittest.mock import Mock
 import pytest
 import yaml
 
+import engine
 from engine.cuda_setup import _WHEEL_TAGS
 from gui.version import APP_VERSION, GITHUB_REPO
 
@@ -34,6 +37,44 @@ def _python_step(job, step_id):
     return "\n".join(lines)
 
 
+def _shell_commands(script):
+    """Split a run block into commands roughly as bash reads them, without running it."""
+    commands = []
+    for line in script.replace("\\\n", "").splitlines():  # bash drops backslash-newlines
+        # punctuation_chars splits ; & | off a glued word, as bash does; # starts a comment.
+        lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        if words := list(lexer):
+            commands.append(words)
+    return commands
+
+
+# The reviewed gh release create flags, and whether each takes a value. Others,
+# such as --draft, --prerelease or --latest=false, publish a release the button
+# does not serve, so adding one means reviewing it here first.
+_GH_FLAGS = {"--title": True, "--notes-file": True, "--verify-tag": False, "--latest": False}
+
+# A status function in an if: replaces GitHub's implicit success(), so that
+# step or job would also run after the verify-release gate failed.
+_STATUS_CHECK = re.compile(r"\b(always|failure|cancelled|success)\s*\(", re.I)
+
+# Shell commands that publish or tag, at the start of a line or after ; & | (
+_PUBLISHES = re.compile(r"(^|[;&|(])\s*gh\s+release\b", re.M)
+_TAGS = re.compile(r"(^|[;&|(])\s*git\s+(tag|push)\b", re.M)
+
+
+def _gh_positional_args(words):
+    positional, words = [], iter(words)
+    for word in words:
+        if word.startswith("-"):
+            assert word in _GH_FLAGS, f"unreviewed gh release create flag: {word}"
+            if _GH_FLAGS[word]:
+                next(words)
+        else:
+            positional.append(word)
+    return positional
+
+
 def test_url_job_runs_independently_on_publication():
     workflow = _workflow("lint.yml")
     assert "published" in workflow["on"]["release"]["types"]
@@ -52,12 +93,31 @@ def test_url_job_runs_independently_on_publication():
 
 
 def test_release_checks_the_button_before_tagging_and_publishing(tmp_path, monkeypatch, capsys):
-    job = _workflow("release.yml")["jobs"]["release"]
-    ids = [s.get("id") for s in job["steps"]]
+    jobs = _workflow("release.yml")["jobs"]
+    job = jobs["release"]
+    steps = job["steps"]
+    ids = [s.get("id") for s in steps]
     assert ids.index("verify-release") < ids.index("create-tag") < ids.index("publish-release")
     assert job["env"]["DOWNLOAD_ZIP"] == ASSET
-    publish = job["steps"][ids.index("publish-release")]["run"]
-    assert 'gh release create "$TAG_NAME"' in publish and '"$DOWNLOAD_ZIP"' in publish
+    for name, other in jobs.items():
+        assert not _STATUS_CHECK.search(other.get("if", "")), name
+    for step in steps[ids.index("verify-release") + 1 :]:
+        assert not _STATUS_CHECK.search(step.get("if", "")), step.get("name")
+    assert steps[ids.index("create-tag")]["if"] == "github.event_name == 'workflow_dispatch'"
+    publish = steps[ids.index("publish-release")]
+    for step in steps:
+        run, name = step.get("run", ""), step.get("name", step.get("uses"))
+        # Only the checked steps may tag or publish, so a stray copy can't skip the gate.
+        assert bool(_PUBLISHES.search(run)) == (step is publish), name
+        assert bool(_TAGS.search(run)) == (step.get("id") == "create-tag"), name
+        # A step-level value would shadow the job's, which the checks here rely on.
+        assert not {"DOWNLOAD_ZIP", "TAG_NAME"} & set(step.get("env", {})), name
+    # Read the command as bash would, so a commented-out or detached ZIP line
+    # fails here instead of publishing a release the button can't download.
+    commands = _shell_commands(publish["run"])
+    assert len(commands) == 1, f"publish-release must stay one gh release create: {commands}"
+    assert commands[0][:3] == ["gh", "release", "create"]
+    assert _gh_positional_args(commands[0][3:]) == ["$TAG_NAME", "$DOWNLOAD_ZIP"]
 
     gate = tmp_path / "verify.py"
     gate.write_text(_python_step(job, "verify-release"), encoding="utf-8")
@@ -94,10 +154,15 @@ def test_download_probes_by_event(event, tmp_path, monkeypatch):
     probe.write_text(_python_step(job, "check-urls"), encoding="utf-8")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("GITHUB_EVENT_NAME", event)
+    # CI sets GITHUB_WORKSPACE to the checkout, where setup.bat does exist.
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path))
     shutil.copyfile(REPO / "README.md", tmp_path / "README.md")
     if event == "release":
         # Neither the Windows installer nor the CUDA module should be needed.
+        # Block both import forms: `from engine import cuda_setup` reads the
+        # package attribute this module's own import already set.
         monkeypatch.setitem(sys.modules, "engine.cuda_setup", None)
+        monkeypatch.delattr(engine, "cuda_setup", raising=False)
     else:
         shutil.copyfile(REPO / "setup.bat", tmp_path / "setup.bat")
 
