@@ -2,18 +2,22 @@ name: Lint & Test
 
 # Fast checks on every push/PR: static analysis plus a headless unit-test
 # run of the pure core logic (CUDA wheel mapping, model registry, config,
-# caption cleanup). No GPU or display required.
+# caption cleanup). Published releases run only the URL guard, catching a
+# missing fixed-name download asset immediately. No GPU or display required.
 
 on:
   push:
     branches: [main]
   pull_request:
+  release:
+    types: [published]
 
 permissions:
   contents: read
 
 jobs:
   lint:
+    if: github.event_name != 'release'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -35,6 +39,7 @@ jobs:
           ruff check --output-format github app.py doctor.py engine gui tests
 
   test:
+    if: github.event_name != 'release'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -71,45 +76,73 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          # Read the live README on releases. Empty ref lets checkout pin
+          # pushes and PRs to the triggering SHA, including on reruns.
+          ref: ${{ github.event_name == 'release' && github.event.repository.default_branch || '' }}
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: HEAD-check all pinned wheel URLs
+      - name: HEAD-check all pinned wheel URLs and the README download button
+        id: check-urls
         run: |
           python - <<'EOF'
-          import re, sys, time, urllib.request
+          import os, re, subprocess, sys, time
+          from pathlib import Path
 
-          template = None
-          for line in open("setup.bat", encoding="utf-8", errors="replace"):
-              m = re.search(r'set "WHEEL_URL=(https://[^"]+)"', line)
-              if m:
-                  template = m.group(1)
-                  break
-          assert template, "WHEEL_URL template not found in setup.bat"
+          # Release checks must work independently of the Windows installer.
+          checks = []
+          if os.environ.get("GITHUB_EVENT_NAME") != "release":
+              from engine.cuda_setup import _WHEEL_TAGS
 
-          sys.path.insert(0, ".")
-          from engine.cuda_setup import _WHEEL_TAGS
+              with open("setup.bat", encoding="utf-8", errors="replace") as installer:
+                  match = re.search(r'set "WHEEL_URL=(https://[^"]+)"', installer.read())
+              if not match:
+                  sys.exit("WHEEL_URL template not found in setup.bat")
+              template = match.group(1)
+              checks.extend(
+                  (tag, template.replace("!CUDA_WHEEL!", tag).replace("%%2B", "%2B"))
+                  for _, tag in _WHEEL_TAGS
+              )
+          # The README download button resolves against the newest published
+          # release, so it can be checked here too: a release published
+          # without the button's ZIP would 404 every new user.
+          button = re.search(
+              r'<a href="([^"]+)">\s*<img src="https://img\.shields\.io/badge/[^"]*DOWNLOAD',
+              Path("README.md").read_text(encoding="utf-8"),
+          )
+          assert button, "README download button not found"
+          checks.append(("README download button", button.group(1)))
 
           failures = []
-          for _, tag in _WHEEL_TAGS:
-              url = template.replace("!CUDA_WHEEL!", tag).replace("%%2B", "%2B")
+          for tag, url in checks:
               # Retry with backoff so a transient network hiccup / rate limit
-              # doesn't fail CI when the URL hasn't actually rotted.
-              last_exc = None
-              for attempt in range(3):
-                  req = urllib.request.Request(url, method="HEAD")
-                  try:
-                      with urllib.request.urlopen(req, timeout=30) as resp:
-                          print(f"OK   {tag}: {resp.status}")
-                          break
-                  except Exception as exc:
-                      last_exc = exc
-                      time.sleep(5 * (attempt + 1))
+              # doesn't fail CI. Allow extra time for a new release to propagate.
+              last_error = None
+              attempts = 6 if tag == "README download button" else 3
+              for attempt in range(attempts):
+                  # Preserve HEAD across redirects to the asset host.
+                  result = subprocess.run(
+                      [
+                          "curl", "--head", "--location", "--fail", "--silent",
+                          "--show-error", "--max-time", "30", "--output", "/dev/null",
+                          "--write-out", "%{http_code}", "--", url,
+                      ],
+                      capture_output=True,
+                      text=True,
+                      errors="replace",
+                  )
+                  if result.returncode == 0 and result.stdout.strip() == "200":
+                      print(f"OK   {tag}: {result.stdout.strip()}")
+                      break
+                  last_error = result.stderr.strip() or f"HTTP {result.stdout.strip()} (curl exit {result.returncode})"
+                  if attempt + 1 < attempts:
+                      delay = 10 if attempts == 6 else 5 * (attempt + 1)
+                      time.sleep(delay)
               else:
                   failures.append(tag)
-                  print(f"FAIL {tag}: {last_exc}\n     {url}")
+                  print(f"FAIL {tag}: {last_error}\n     {url}")
           if failures:
-              sys.exit(f"wheel URL(s) no longer published: {', '.join(failures)}")
+              sys.exit(f"URL(s) no longer published: {', '.join(failures)}")
           EOF

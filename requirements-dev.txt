@@ -5,4 +5,5 @@
 #   Windows:       .venv\Scripts\python.exe -m pytest tests/ -q
 
 pytest>=8.0
+PyYAML>=6.0  # Parse GitHub Actions workflows in the release tests.
 ruff>=0.16
