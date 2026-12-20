@@ -28,12 +28,14 @@ def _workflow(name):
     return yaml.load(source, Loader=yaml.BaseLoader)
 
 
-def _python_step(job, step_id):
+def _python_step(job, step_id, command):
     """Read only the selected Python heredoc. No shell or GitHub CLI required."""
     step = next(s for s in job["steps"] if s.get("id") == step_id)
-    assert "if" not in step and "continue-on-error" not in step
+    assert not {"if", "continue-on-error", "shell", "working-directory"} & set(step)
     start, *lines, end = step["run"].strip().splitlines()
-    assert start.startswith("python") and start.endswith("<<'EOF'") and end == "EOF"
+    # The whole first line is pinned: a pipe, redirect or || on it can hand the
+    # heredoc to another program or hide the script's exit status.
+    assert start == f"{command} <<'EOF'" and end == "EOF"
     return "\n".join(lines)
 
 
@@ -120,7 +122,9 @@ def test_release_checks_the_button_before_tagging_and_publishing(tmp_path, monke
     assert _gh_positional_args(commands[0][3:]) == ["$TAG_NAME", "$DOWNLOAD_ZIP"]
 
     gate = tmp_path / "verify.py"
-    gate.write_text(_python_step(job, "verify-release"), encoding="utf-8")
+    gate.write_text(
+        _python_step(job, "verify-release", 'python3 - "$TAG_NAME"'), encoding="utf-8"
+    )
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("GITHUB_REPOSITORY", GITHUB_REPO)
     monkeypatch.setenv("DOWNLOAD_ZIP", ASSET)
@@ -139,19 +143,49 @@ def test_release_checks_the_button_before_tagging_and_publishing(tmp_path, monke
         )
         runpy.run_path(str(gate))
 
+    def gate_refuses():
+        with pytest.raises(SystemExit) as error:
+            runpy.run_path(str(gate))
+        assert error.value.code == 1
+        assert "::error::" in capsys.readouterr().out
+
+    # The next patch release, so comparing only part of a version is not enough.
+    *head, patch = APP_VERSION.split(".")
+    near = ".".join([*head, str(int(patch) + 1)])
+    title = re.search(r"<h1[^>]*>[^<]*</h1>", original).group(0)
+    bumped_title = title.replace(f"V{APP_VERSION}", f"V{near}")
     stale = f"https://github.com/{GITHUB_REPO}/archive/refs/heads/main.zip"
-    readme.write_text(original.replace(BUTTON, stale), encoding="utf-8")
-    with pytest.raises(SystemExit) as error:
-        runpy.run_path(str(gate))
-    assert error.value.code == 1
-    assert "::error::" in capsys.readouterr().out
+    # One wrong value at a time: the gate must refuse each of them on its own.
+    for name, current, outdated in (
+        ("README.md", BUTTON, stale),
+        ("README.md", f"badge/version-{APP_VERSION}-", f"badge/version-{near}-"),
+        ("README.md", title, bumped_title),
+        ("pyproject.toml", f'version = "{APP_VERSION}"', f'version = "{near}"'),
+        # A newer entry on top: the newest heading has to match, not just any heading.
+        ("CHANGELOG.md", f"## [{APP_VERSION}]", f"## [{near}]\n\n## [{APP_VERSION}]"),
+        ("gui/version.py", APP_VERSION, near),
+    ):
+        path = tmp_path / name
+        text = path.read_text(encoding="utf-8")
+        assert current != outdated and current in text, name
+        path.write_text(text.replace(current, outdated), encoding="utf-8")
+        gate_refuses()
+        path.write_text(text, encoding="utf-8")
+    # A tag that disagrees with an otherwise consistent tree is refused too. It
+    # still is once the README title alone says that tag, so the title check
+    # passes and only the comparison of the tag with the version files is left.
+    runpy.run_path(str(gate))
+    monkeypatch.setattr(sys, "argv", [str(gate), f"V{near}"])
+    gate_refuses()
+    readme.write_text(original.replace(title, bumped_title), encoding="utf-8")
+    gate_refuses()
 
 
 @pytest.mark.parametrize("event", ["release", "push", "pull_request"])
 def test_download_probes_by_event(event, tmp_path, monkeypatch):
     job = _workflow("lint.yml")["jobs"]["wheel-urls"]
     probe = tmp_path / "probe.py"
-    probe.write_text(_python_step(job, "check-urls"), encoding="utf-8")
+    probe.write_text(_python_step(job, "check-urls", "python -"), encoding="utf-8")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("GITHUB_EVENT_NAME", event)
     # CI sets GITHUB_WORKSPACE to the checkout, where setup.bat does exist.
